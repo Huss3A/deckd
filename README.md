@@ -74,7 +74,8 @@ action = { type = "run", command = "notepad.exe" }
 ```
 
 Actions: `run {command,args}`, `open {target}`, `hotkey {keys}` (e.g. `win+shift+s`), `media {key}`
-(`vol_up vol_down mute mic_mute play_pause next prev stop`), `page {to}` (`next`, `prev`, `home` or a page number),
+(`vol_up vol_down mute mic_mute play_pause next prev stop monitors_off`; `monitors_off` turns the screens off without
+sleeping the PC, and moving the mouse wakes them), `page {to}` (`next`, `prev`, `home` or a page number),
 `text {text}` (types the text into the focused window; line breaks press Enter), `delay {ms}` (10-60000) and
 `macro {steps}`: several actions run in order on their own thread, e.g.
 ```toml
