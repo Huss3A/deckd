@@ -22,6 +22,16 @@ fn media_vk(name: &str) -> Option<u16> {
     })
 }
 
+/// Switch every monitor off without sleeping the computer. Waits a moment first so the pressing hand's own
+/// vibration or the key release is not taken as input that wakes the screens straight away.
+fn monitors_off() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SYSCOMMAND};
+    const SC_MONITORPOWER: usize = 0xF170;
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    let mut res = 0usize;
+    unsafe { SendMessageTimeoutW(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER, 2, SMTO_ABORTIFHUNG, 1000, &mut res) };
+}
+
 fn key_vk(name: &str) -> Option<u16> {
     let n = name.to_ascii_lowercase();
     if n.len() == 1 {
@@ -81,7 +91,7 @@ fn parse_hotkey(keys: &str) -> Result<(Vec<u16>, u16), String> {
 pub fn validate(action: &Action) -> Result<(), String> {
     match action {
         Action::Hotkey { keys } => parse_hotkey(keys).map(|_| ()),
-        Action::Media { key } if key == "mic_mute" => Ok(()),
+        Action::Media { key } if key == "mic_mute" || key == "monitors_off" => Ok(()),
         Action::Media { key } => media_vk(key).map(|_| ()).ok_or(format!("unknown media key {key:?}")),
         Action::Run { command, .. } if command.trim().is_empty() => Err("run action has an empty command".into()),
         Action::Open { target } if target.trim().is_empty() => Err("open action has an empty target".into()),
@@ -331,6 +341,8 @@ fn execute_single(action: &Action, log: &dyn Fn(String)) -> Result<(), String> {
         Action::Media { key } if key == "mic_mute" => {
             crate::audio::toggle(crate::audio::Kind::Mic)?;
         }
+        // not a real media key: turns the screens off (the PC keeps running); a mouse move or key press wakes them
+        Action::Media { key } if key == "monitors_off" => monitors_off(),
         Action::Media { key } => {
             let vk = media_vk(key).ok_or(format!("unknown media key {key:?}"))?;
             press(&[key_event(vk, false), key_event(vk, true)]);

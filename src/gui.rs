@@ -704,6 +704,7 @@ impl App {
                         ("next", "⏭ Next"),
                         ("stop", "⏹ Stop"),
                         ("mic_mute", "🎤 Mic mute"),
+                        ("monitors_off", "🖥 Screens off"),
                     ] {
                         ui.selectable_value(key, k.to_string(), name);
                     }

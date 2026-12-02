@@ -543,7 +543,7 @@ fn schema() -> Value {
         {"type": "object", "required": ["type", "command"], "properties": {"type": {"const": "run"}, "command": {"type": "string"}, "args": {"type": "array", "items": {"type": "string"}}}},
         {"type": "object", "required": ["type", "target"], "properties": {"type": {"const": "open"}, "target": {"type": "string"}}},
         {"type": "object", "required": ["type", "keys"], "properties": {"type": {"const": "hotkey"}, "keys": {"type": "string", "examples": ["ctrl+shift+m", "win+shift+s"]}}},
-        {"type": "object", "required": ["type", "key"], "properties": {"type": {"const": "media"}, "key": {"enum": ["vol_up", "vol_down", "mute", "play_pause", "next", "prev", "stop"]}}},
+        {"type": "object", "required": ["type", "key"], "properties": {"type": {"const": "media"}, "key": {"enum": ["vol_up", "vol_down", "mute", "play_pause", "next", "prev", "stop", "mic_mute", "monitors_off"]}}},
         {"type": "object", "required": ["type", "text"], "properties": {"type": {"const": "print"}, "text": {"type": "string", "description": "message written to the deckd log"}}},
         {"type": "object", "required": ["type", "to"], "properties": {"type": {"const": "page"}, "to": {"type": "string", "description": "next, prev, home or a page number 1-9"}}},
         {"type": "object", "required": ["type", "ms"], "properties": {"type": {"const": "delay"}, "ms": {"type": "integer", "minimum": 10, "maximum": 60000, "description": "wait; useful as a macro step"}}},

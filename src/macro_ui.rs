@@ -51,6 +51,7 @@ fn media_name(k: &str) -> (&'static str, &'static str) {
         "next" => ("⏭", "Next"),
         "stop" => ("⏹", "Stop"),
         "mic_mute" => ("🎤", "Mic mute"),
+        "monitors_off" => ("🖥", "Screens off"),
         _ => ("♪", "Media"),
     }
 }

@@ -55,6 +55,7 @@ pub(super) fn presets() -> Vec<Preset> {
         pr("Stop", "Stop playback", "Media", "⏹", "Stop", "#2563d6", || media("stop")),
         // ---- Windows ----
         pr("Show desktop", "Win+D", "Windows", "🖥", "Desktop", "#2b6cb0", || hk("win+d")),
+        pr("Screens off", "Turn the monitors off, PC keeps running; move the mouse to wake", "Windows", "🌙", "Screens", "#2b6cb0", || media("monitors_off")),
         pr("Lock PC", "Win+L", "Windows", "🔒", "Lock", "#2b6cb0", || hk("win+l")),
         pr("Task Manager", "Ctrl+Shift+Esc", "Windows", "📊", "Tasks", "#2b6cb0", || hk("ctrl+shift+esc")),
         pr("Screenshot", "Snipping tool (Win+Shift+S)", "Windows", "✂", "Snip", "#2b6cb0", || hk("win+shift+s")),
