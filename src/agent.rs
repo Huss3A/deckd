@@ -10,7 +10,7 @@ use std::io::Read;
 use std::path::PathBuf;
 
 pub const COMMANDS: &[&str] =
-    &["status", "events", "list", "get", "set", "clear", "set-brightness", "feedback", "validate", "preview", "press", "schema"];
+    &["profiles", "smart", "status", "events", "list", "get", "set", "clear", "set-brightness", "feedback", "validate", "preview", "press", "schema"];
 
 pub struct CliError {
     code: &'static str,
@@ -34,7 +34,7 @@ struct Args {
     flags: Vec<(String, String)>,
 }
 
-const BOOL_FLAGS: &[&str] = &["json", "execute", "dry-run", "split", "clear-holds", "alt", "append", "history"];
+const BOOL_FLAGS: &[&str] = &["json", "execute", "dry-run", "split", "clear-holds", "alt", "append", "history", "anywhere", "in-app-only"];
 
 fn parse_args(raw: &[String]) -> Result<Args, CliError> {
     let (mut pos, mut flags) = (Vec::new(), Vec::new());
@@ -74,6 +74,25 @@ fn load(a: &Args) -> Result<Config, CliError> {
     Config::load(&config_path(a)).map_err(invalid)
 }
 
+/// Select the profile named by `--app` / `--title` / `--context` (nothing to do without them). With `create`, add it if missing.
+fn select_profile(cfg: &mut Config, a: &Args, create: bool) -> Result<(), CliError> {
+    let (app, title) = (a.get("app").unwrap_or_default(), a.get("title").unwrap_or_default());
+    let context = a.get("context").unwrap_or_default();
+    if app.is_empty() && title.is_empty() && context.is_empty() {
+        return Ok(());
+    }
+    let app = app.to_lowercase().trim_end_matches(".exe").to_string();
+    cfg.profile = match cfg.find_profile(&app, title, context) {
+        Some(i) => Some(i),
+        None if create => {
+            cfg.profiles.push(crate::config::Profile { app, title: title.to_string(), context: context.to_string(), anywhere: false, buttons: Vec::new() });
+            Some(cfg.profiles.len() - 1)
+        }
+        None => return Err(usage("no profile with that --app / --title / --context (see `deckd profiles`)")),
+    };
+    Ok(())
+}
+
 fn cell_arg(a: &Args) -> Result<(u8, u8), CliError> {
     let s = a.pos.first().ok_or_else(|| usage("missing position, e.g. \"0,1\""))?;
     Button { pos: s.clone(), ..Button::default() }.cell().map_err(usage)
@@ -90,7 +109,8 @@ fn page_arg(a: &Args) -> Result<u8, CliError> {
 /// Everything the GUI/service checks before accepting a config.
 fn check(cfg: &Config) -> Result<usize, CliError> {
     cfg.feedback.validate().map_err(invalid)?;
-    for b in &cfg.buttons {
+    cfg.check_smart().map_err(invalid)?;
+    for b in cfg.all_buttons() {
         b.cell().map_err(invalid)?;
         b.check_face().map_err(invalid)?;
         if let Some(c) = b.rim_tap.iter().chain(b.rim_double.iter()).find(|c| crate::config::parse_hex(c).is_none()) {
@@ -106,7 +126,7 @@ fn check(cfg: &Config) -> Result<usize, CliError> {
             actions::validate(act).map_err(|e| invalid(format!("button {:?} (page {}): {e}", b.pos, b.page)))?;
         }
     }
-    for b in &cfg.buttons {
+    for b in cfg.all_buttons() {
         if matches!(b.repeat, Some(Action::Page { .. })) || matches!(b.tap_hold, Some(Action::Page { .. })) {
             return Err(invalid(format!("button {:?} (page {}): a page switch can't be used as a repeat action", b.pos, b.page)));
         }
@@ -121,8 +141,13 @@ fn check(cfg: &Config) -> Result<usize, CliError> {
         }
     }
     let mut total = 0;
-    for p in 1..=cfg.page_count() {
-        total += layout::build_zip(cfg, p).map_err(invalid)?.len();
+    let mut view = cfg.clone();
+    for n in 0..=cfg.profiles.len() {
+        view.profile = n.checked_sub(1);
+        for p in 1..=view.page_count() {
+            let len = layout::build_zip(&view, p).map_err(invalid)?.len();
+            total += if n == 0 { len } else { 0 };
+        }
     }
     Ok(total)
 }
@@ -135,6 +160,8 @@ fn describe(a: &Action) -> String {
         Action::Open { target } => format!("open {target}"),
         Action::Hotkey { keys } => format!("hotkey {keys}"),
         Action::Media { key } => format!("media {key}"),
+        Action::Obs { command, target } => format!("obs {command} {target}").trim_end().to_string(),
+        Action::Discord { command } => format!("discord {command}"),
         Action::Focus { window } => format!("focus window {window:?}"),
         Action::Delay { ms } => format!("wait {ms} ms"),
         Action::Text { text } => format!("type {text:?}"),
@@ -218,6 +245,7 @@ pub fn run(cmd: &str, raw: &[String]) -> Result<(), CliError> {
                 "service_running": live.is_some(),
                 "deck_connected": live.as_ref().map(|s| s["connected"].as_bool().unwrap_or(false)),
                 "page": live.as_ref().and_then(|s| s["page"].as_u64()),
+                "profile": live.as_ref().and_then(|s| s["profile"].as_str().map(str::to_string)),
                 "deck_info": live.as_ref().and_then(|s| s["info"].as_str().map(str::to_string)),
                 "service_pid": live.as_ref().and_then(|s| s["pid"].as_u64()),
             })
@@ -229,7 +257,8 @@ pub fn run(cmd: &str, raw: &[String]) -> Result<(), CliError> {
         }
         "get" => {
             let (c, r) = cell_arg(&a)?;
-            let cfg = load(&a)?;
+            let mut cfg = load(&a)?;
+            select_profile(&mut cfg, &a, false)?;
             match cfg.button_at(page_arg(&a)?, c, r) {
                 Some(b) => json!({"button": b}),
                 None => json!({"button": null, "pos": format!("{c},{r}")}),
@@ -241,6 +270,13 @@ pub fn run(cmd: &str, raw: &[String]) -> Result<(), CliError> {
             let page = page_arg(&a)?;
             if page > cfg.page_count() {
                 cfg.pages = page; // setting a button on a new page creates that page
+            }
+            select_profile(&mut cfg, &a, true)?;
+            if let Some(i) = cfg.profile {
+                cfg.set_smart(c, r, true);
+                if a.has("anywhere") || a.has("in-app-only") {
+                    cfg.profiles[i].anywhere = a.has("anywhere");
+                }
             }
             let b = cfg.button_mut(page, c, r);
             // An empty string clears an optional field.
@@ -280,8 +316,18 @@ pub fn run(cmd: &str, raw: &[String]) -> Result<(), CliError> {
                     "toggle" => Some(S::Toggle),
                     "output_muted" => Some(S::OutputMuted),
                     "mic_muted" => Some(S::MicMuted),
+                    "obs_recording" => Some(S::ObsRecording),
+                    "obs_streaming" => Some(S::ObsStreaming),
+                    "obs_virtualcam" => Some(S::ObsVirtualcam),
+                    "obs_replay" => Some(S::ObsReplay),
+                    "obs_scene" => Some(S::ObsScene),
+                    "obs_muted" => Some(S::ObsMuted),
+                    "discord_muted" => Some(S::DiscordMuted),
+                    "discord_deafened" => Some(S::DiscordDeafened),
+                    "discord_in_voice" => Some(S::DiscordInVoice),
+                    "discord_streaming" => Some(S::DiscordStreaming),
                     "none" | "" => None,
-                    _ => return Err(usage("--state must be toggle, output_muted, mic_muted or none")),
+                    _ => return Err(usage("--state must be toggle, output_muted, mic_muted, obs_recording, obs_streaming, obs_virtualcam, obs_replay, obs_scene, obs_muted, discord_muted, discord_deafened, discord_in_voice, discord_streaming or none")),
                 };
             }
             if ["alt-label", "alt-color", "alt-glyph", "alt-glyph-color", "alt-icon"].iter().any(|k| a.get(k).is_some()) {
@@ -345,7 +391,9 @@ pub fn run(cmd: &str, raw: &[String]) -> Result<(), CliError> {
                     "delay" => Some(Action::Delay { ms: need("ms")?.parse().map_err(|_| usage("--ms must be a number 10-60000"))? }),
                     "text" => Some(Action::Text { text: need("text")? }),
                     "focus" => Some(Action::Focus { window: need("window")? }),
-                    other => return Err(usage(format!("unknown --action-type {other:?}; use run|open|hotkey|media|page|print|delay|text|focus|none"))),
+                    "obs" => Some(Action::Obs { command: need("obs")?, target: a.get("target").unwrap_or_default().to_string() }),
+                    "discord" => Some(Action::Discord { command: need("discord")? }),
+                    other => return Err(usage(format!("unknown --action-type {other:?}; use run|open|hotkey|media|page|print|delay|text|focus|obs|discord|none"))),
                 };
                 // --append adds the action as the next step of a macro in that gesture (a plain action there becomes
                 // step 1 of a new macro). Without it the action replaces whatever was there.
@@ -395,6 +443,10 @@ pub fn run(cmd: &str, raw: &[String]) -> Result<(), CliError> {
             let (c, r) = cell_arg(&a)?;
             let mut cfg = load(&a)?;
             let page = page_arg(&a)?;
+            select_profile(&mut cfg, &a, false)?;
+            if cfg.profile.is_some() && !cfg.is_smart(c, r) {
+                return Err(usage(format!("{c},{r} is not a smart key, so that app has no layout for it")));
+            }
             let existed = cfg.button_at(page, c, r).is_some();
             cfg.clear_button(page, c, r);
             check(&cfg)?;
@@ -436,6 +488,48 @@ pub fn run(cmd: &str, raw: &[String]) -> Result<(), CliError> {
             }
             json!({"saved": changed && !a.has("dry-run"), "feedback": cfg.feedback})
         }
+        // smart [add|remove <col,row>...]: which keys change with the active window
+        "smart" => {
+            let mut cfg = load(&a)?;
+            let on = match a.pos.first().map(String::as_str) {
+                None => None,
+                Some("add") => Some(true),
+                Some("remove") => Some(false),
+                Some(_) => return Err(usage("usage: smart [add|remove <col,row>...]")),
+            };
+            if let Some(on) = on {
+                if a.pos.len() < 2 {
+                    return Err(usage("name at least one position, e.g. smart add 0,2 1,2"));
+                }
+                for s in &a.pos[1..] {
+                    let (c, r) = Button { pos: s.clone(), ..Button::default() }.cell().map_err(usage)?;
+                    cfg.set_smart(c, r, on);
+                }
+                check(&cfg)?;
+                if !a.has("dry-run") {
+                    cfg.save(&config_path(&a)).map_err(internal)?;
+                }
+            }
+            json!({"saved": on.is_some() && !a.has("dry-run"), "smart": cfg.smart})
+        }
+        // profiles [remove --app <name> [--title <text>]]
+        "profiles" => {
+            let mut cfg = load(&a)?;
+            let remove = match a.pos.first().map(String::as_str) {
+                None => false,
+                Some("remove") => true,
+                Some(_) => return Err(usage("usage: profiles [remove --app <name> [--title <text>]]")),
+            };
+            if remove {
+                select_profile(&mut cfg, &a, false)?;
+                let i = cfg.profile.take().ok_or_else(|| usage("profiles remove needs --app, --title or --context"))?;
+                cfg.profiles.remove(i);
+                if !a.has("dry-run") {
+                    cfg.save(&config_path(&a)).map_err(internal)?;
+                }
+            }
+            json!({"saved": remove && !a.has("dry-run"), "smart": cfg.smart, "profiles": cfg.profiles})
+        }
         "set-brightness" => {
             let v: u8 = a.pos.first().and_then(|s| s.parse().ok()).filter(|v| *v <= 100).ok_or_else(|| usage("usage: set-brightness <0-100>"))?;
             let mut cfg = load(&a)?;
@@ -451,7 +545,8 @@ pub fn run(cmd: &str, raw: &[String]) -> Result<(), CliError> {
             json!({"valid": true, "buttons": cfg.buttons.len(), "layout_zip_bytes": bytes})
         }
         "preview" => {
-            let cfg = load(&a)?;
+            let mut cfg = load(&a)?;
+            select_profile(&mut cfg, &a, false)?;
             let dir = PathBuf::from(a.get("out").ok_or_else(|| usage("usage: preview --out <dir>"))?);
             std::fs::create_dir_all(&dir).map_err(|e| internal(e.to_string()))?;
             let mut files = Vec::new();
@@ -482,7 +577,8 @@ pub fn run(cmd: &str, raw: &[String]) -> Result<(), CliError> {
         }
         "press" => {
             let s = a.pos.first().ok_or_else(|| usage("usage: press <col,row|index> [--execute]"))?;
-            let cfg = load(&a)?;
+            let mut cfg = load(&a)?;
+            select_profile(&mut cfg, &a, false)?;
             let (c, r) = match s.parse::<u8>() {
                 Ok(i) if i <= 13 => (i % 5, i / 5), // 13 = the wide slot, cell 3,2
                 Ok(_) => return Err(usage("index must be 0-13 (13 is the wide slot, 3,2)")),
@@ -548,6 +644,8 @@ fn schema() -> Value {
         {"type": "object", "required": ["type", "to"], "properties": {"type": {"const": "page"}, "to": {"type": "string", "description": "next, prev, home or a page number 1-9"}}},
         {"type": "object", "required": ["type", "ms"], "properties": {"type": {"const": "delay"}, "ms": {"type": "integer", "minimum": 10, "maximum": 60000, "description": "wait; useful as a macro step"}}},
         {"type": "object", "required": ["type", "text"], "properties": {"type": {"const": "text"}, "text": {"type": "string", "maxLength": 1000, "description": "typed into the focused window; line breaks press Enter"}}},
+        {"type": "object", "required": ["type", "command"], "properties": {"type": {"const": "obs"}, "command": {"enum": ["record", "record_pause", "stream", "stop", "scene", "scene_toggle", "mute", "virtualcam", "replay_buffer", "save_replay"]}, "target": {"type": "string", "description": "scene name (scene, scene_toggle) or source name (mute)"}}},
+        {"type": "object", "required": ["type", "command"], "properties": {"type": {"const": "discord"}, "command": {"enum": ["mute", "deafen", "leave", "share_game", "share_screen"]}}},
         {"type": "object", "required": ["type", "steps"], "properties": {"type": {"const": "macro"}, "steps": {"type": "array", "minItems": 1, "maxItems": 50, "description": "run in order on their own thread; no page or macro steps; not allowed as repeat / tap_hold", "items": {"type": "object", "description": "any action except page and macro"}}}}
     ]});
     json!({
@@ -563,6 +661,9 @@ fn schema() -> Value {
                 "radius": {"type": "integer", "minimum": 0, "maximum": 60, "default": 18, "description": "corner rounding of the rim"},
                 "flash_ms": {"type": "integer", "minimum": 100, "maximum": 3000, "default": 350},
                 "tap": color, "double": color, "hold": color, "repeat": color}},
+            "obs": {"type": "object", "description": "OBS WebSocket server", "properties": {"host": {"type": "string", "default": "127.0.0.1"}, "port": {"type": "integer", "default": 4455}, "password": {"type": "string"}}},
+            "smart": {"type": "array", "items": {"type": "string"}, "description": "keys (col,row) that change with the active window"},
+            "profile": {"type": "array", "description": "per-app layouts for the smart keys", "items": {"type": "object", "properties": {"app": {"type": "string", "description": "program name without .exe"}, "title": {"type": "string", "description": "window title must contain this"}, "context": {"enum": ["obs:streaming", "obs:recording", "obs:live", "discord:call", "discord:streaming", "discord:dm"], "description": "a state reported by OBS or a plugin, instead of app/title"}, "anywhere": {"type": "boolean", "description": "context layout stays while other programs are in front"}, "button": {"type": "array", "description": "same shape as the top-level button entries; only smart positions are used"}}}},
             "glyph_font": {"type": "string", "description": "Font file for glyph symbols", "default": "C:\\Windows\\Fonts\\seguisym.ttf"},
             "button": {"type": "array", "items": {
                 "type": "object",
@@ -575,7 +676,7 @@ fn schema() -> Value {
                     "glyph": {"type": "string", "description": "symbol drawn large in the middle"},
                     "glyph_color": color,
                     "face": {"enum": ["image", "live_clock", "live_stats", "clock", "stats"], "description": "what the button shows; clock/stats = the firmware's own display, wide slot 3,2 only; an icon ending in .gif animates"},
-                    "state": {"enum": ["toggle", "output_muted", "mic_muted"], "description": "what switches the button to its alt look: a tap toggle, or the real speaker / microphone mute state"},
+                    "state": {"enum": ["toggle", "output_muted", "mic_muted", "obs_recording", "obs_streaming", "obs_virtualcam", "obs_replay", "obs_scene", "obs_muted", "discord_muted", "discord_deafened", "discord_in_voice", "discord_streaming"], "description": "what switches the button to its alt look: a tap toggle, or the real speaker / microphone mute state"},
                     "alt": {"type": "object", "description": "look shown while the state is on; fields override the normal look", "properties": {"label": {"type": "string"}, "color": {"type": "string"}, "glyph": {"type": "string"}, "glyph_color": {"type": "string"}, "icon": {"type": "string"}}},
                     "refresh_ms": {"type": "integer", "minimum": 200, "maximum": 60000, "description": "live faces: redraw interval"},
                     "clock_format": {"type": "string", "description": "live_clock: strftime format, e.g. %H:%M or %H:%M:%S"},

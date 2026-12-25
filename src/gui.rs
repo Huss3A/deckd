@@ -42,6 +42,8 @@ enum Kind {
     Delay,
     Macro,
     Focus,
+    Obs,
+    Discord,
 }
 
 /// The step list of the macro in an action slot of a button ("press", "double", "repeat", "tap_hold", "hold<n>").
@@ -72,6 +74,8 @@ fn kind_of(a: &Option<Action>) -> Kind {
         Some(Action::Hotkey { .. }) => Kind::Hotkey,
         Some(Action::Media { .. }) => Kind::Media,
         Some(Action::Focus { .. }) => Kind::Focus,
+        Some(Action::Obs { .. }) => Kind::Obs,
+        Some(Action::Discord { .. }) => Kind::Discord,
     }
 }
 
@@ -88,6 +92,8 @@ struct App {
     show_log: bool,
     saved_at: Option<Instant>,
     test_msg: Option<(String, (bool, String))>,
+    /// Scene and source names last read from OBS (for the action editor).
+    obs_names: Option<Result<(Vec<String>, Vec<String>), String>>,
     drag: Option<(u8, u8)>,
     /// Cell the dragged button would land on if dropped now.
     drag_hover: Option<(u8, u8)>,
@@ -196,8 +202,13 @@ impl App {
         if b.face.is_firmware() && cell != (3, 2) {
             b.face = Face::Image; // firmware faces only exist on the wide slot
         }
-        self.cfg.clear_button(self.page, cell.0, cell.1);
-        self.cfg.buttons.push(b);
+        if self.cfg.profile.is_some() && self.cfg.is_smart(cell.0, cell.1) {
+            (b.page, b.pinned) = (1, false);
+            *self.cfg.button_mut(self.page, cell.0, cell.1) = b;
+        } else {
+            self.cfg.clear_button(self.page, cell.0, cell.1);
+            self.cfg.buttons.push(b);
+        }
         self.selected = Some(cell);
         self.changed();
         self.toast("Pasted");
@@ -215,8 +226,10 @@ impl App {
         if self.dirty_since.is_some() {
             self.try_save();
         }
+        let editing = self.cfg.profile;
         if let Some(prev) = self.undo.pop() {
             self.redo.push(std::mem::replace(&mut self.cfg, prev));
+            self.cfg.profile = editing.filter(|&i| i < self.cfg.profiles.len());
             self.committed = self.cfg.clone();
             self.restoring = true;
             self.changed();
@@ -228,8 +241,10 @@ impl App {
         if self.dirty_since.is_some() {
             self.try_save();
         }
+        let editing = self.cfg.profile;
         if let Some(next) = self.redo.pop() {
             self.undo.push(std::mem::replace(&mut self.cfg, next));
+            self.cfg.profile = editing.filter(|&i| i < self.cfg.profiles.len());
             self.committed = self.cfg.clone();
             self.restoring = true;
             self.changed();
@@ -243,6 +258,19 @@ impl App {
             return;
         }
         let page = self.page;
+        if self.cfg.profile.is_some() && (self.cfg.is_smart(a.0, a.1) || self.cfg.is_smart(b.0, b.1)) {
+            if !(self.cfg.is_smart(a.0, a.1) && self.cfg.is_smart(b.0, b.1)) {
+                self.toast("In an app layout, drag smart keys onto smart keys");
+                return;
+            }
+            let copy = |c: (u8, u8), at: (u8, u8), cfg: &Config| Button { page: 1, pinned: false, pos: format!("{},{}", at.0, at.1), ..cfg.button_at(page, c.0, c.1).cloned().unwrap_or_default() };
+            let (to_b, to_a) = (copy(a, b, &self.cfg), copy(b, a, &self.cfg));
+            *self.cfg.button_mut(page, b.0, b.1) = to_b;
+            *self.cfg.button_mut(page, a.0, a.1) = to_a;
+            self.selected = Some(b);
+            self.changed();
+            return;
+        }
         for btn in self.cfg.buttons.iter_mut().filter(|b| b.page == page) {
             match btn.cell() {
                 Ok(c) if c == a => btn.pos = format!("{},{}", b.0, b.1),
@@ -258,6 +286,10 @@ impl App {
     /// to `a` on `sp`), or, with no cell given, onto the first free cell of that page.
     fn move_across_pages(&mut self, sp: u8, a: (u8, u8), dp: u8, b: Option<(u8, u8)>) {
         if sp == dp {
+            return;
+        }
+        if self.cfg.profile.is_some() && self.cfg.is_smart(a.0, a.1) {
+            self.toast("Switch to Default to move smart keys between pages");
             return;
         }
         let cell_of = |btn: &Button| btn.cell().ok();
@@ -294,10 +326,9 @@ impl App {
             return;
         }
         // Validate the way the service will, so a bad edit never reaches the deck or the file.
-        let check = self
+        let check = self.cfg.check_smart().and_then(|_| self
             .cfg
-            .buttons
-            .iter()
+            .all_buttons()
             .try_for_each(|b| {
                 b.cell()?;
                 b.check_face()?;
@@ -306,8 +337,14 @@ impl App {
                     .flatten()
                     .chain(b.holds.iter().map(|h| &h.action))
                     .try_for_each(|a| actions::validate(a).map_err(|e| format!("button {:?} (page {}): {e}", b.pos, b.page)))
-            })
-            .and_then(|_| (1..=self.cfg.page_count()).try_for_each(|p| layout::build_zip(&self.cfg, p).map(|_| ())));
+            }))
+            .and_then(|_| {
+                (0..=self.cfg.profiles.len()).try_for_each(|n| {
+                    let mut view = self.cfg.clone();
+                    view.profile = n.checked_sub(1);
+                    (1..=view.page_count()).try_for_each(|p| layout::build_zip(&view, p).map(|_| ()))
+                })
+            });
         self.save_error = match check.and_then(|_| self.cfg.save(&self.path)) {
             Ok(()) => {
                 self.saved_at = Some(Instant::now());
@@ -481,6 +518,11 @@ impl App {
         if b.as_ref().is_some_and(|b| b.pinned) {
             ui.painter().text(rect.right_top() + Vec2::new(-9.0, 10.0), Align2::CENTER_CENTER, "📌", FontId::proportional(12.0), Color32::WHITE);
         }
+        if self.cfg.is_smart(col, row) {
+            // bright: this app layout has its own key here; dim: it shows the default
+            let own = self.cfg.profile.is_none() || self.cfg.profile_button(col, row).is_some();
+            ui.painter().text(rect.left_top() + Vec2::new(10.0, 10.0), Align2::CENTER_CENTER, "⚡", FontId::proportional(13.0), if own { th.warn } else { th.text_dim });
+        }
         let caption = match b.as_ref().map(|b| b.face) {
             None if (col, row) == (3, 2) => Some("wide slot: firmware clock\n(click to set up a button)"),
             Some(Face::Clock) => Some("firmware clock"),
@@ -586,7 +628,7 @@ impl App {
         let mut kind = kind_of(action);
         let old_kind = kind;
         if !step {
-            let kinds: &[(Kind, &str)] = &[(Kind::None, "Nothing"), (Kind::Run, "Program"), (Kind::Open, "Open"), (Kind::Hotkey, "Hotkey"), (Kind::Media, "Media"), (Kind::Text, "Type text"), (Kind::Focus, "Focus window"), (Kind::Macro, "Macro"), (Kind::Page, "Page"), (Kind::Print, "Print")];
+            let kinds: &[(Kind, &str)] = &[(Kind::None, "Nothing"), (Kind::Run, "Program"), (Kind::Open, "Open"), (Kind::Hotkey, "Hotkey"), (Kind::Media, "Media"), (Kind::Obs, "OBS"), (Kind::Discord, "Discord"), (Kind::Text, "Type text"), (Kind::Focus, "Focus window"), (Kind::Macro, "Macro"), (Kind::Page, "Page"), (Kind::Print, "Print")];
             let cur = kinds.iter().find(|(k, _)| *k == kind).map(|(_, n)| *n).unwrap_or("Nothing");
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("Action").color(self.styles.theme.text_dim));
@@ -607,6 +649,8 @@ impl App {
                 Kind::Open => Some(Action::Open { target: String::new() }),
                 Kind::Hotkey => Some(Action::Hotkey { keys: String::new() }),
                 Kind::Media => Some(Action::Media { key: "play_pause".into() }),
+                Kind::Obs => Some(Action::Obs { command: "record".into(), target: String::new() }),
+                Kind::Discord => Some(Action::Discord { command: "mute".into() }),
                 Kind::Page => Some(Action::Page { to: "next".into() }),
                 Kind::Print => Some(Action::Print { text: "hello".into() }),
                 Kind::Text => Some(Action::Text { text: String::new() }),
@@ -709,6 +753,46 @@ impl App {
                         ui.selectable_value(key, k.to_string(), name);
                     }
                 });
+            }
+            Some(Action::Obs { command, target }) => {
+                ui.horizontal_wrapped(|ui| {
+                    for (k, name) in crate::obs::COMMANDS {
+                        ui.selectable_value(command, k.to_string(), name);
+                    }
+                });
+                if crate::obs::needs_target(command) {
+                    let scene = command != "mute";
+                    ui.horizontal(|ui| {
+                        let w = room(ui, 150.0);
+                        ui.add(egui::TextEdit::singleline(target).desired_width(w).hint_text(if scene { "scene name" } else { "source name, e.g. Mic/Aux" }));
+                        // ask OBS once per click, not every frame
+                        if ui.button("From OBS").on_hover_text("Load the names from the running OBS").clicked() {
+                            self.obs_names = Some(crate::obs::Client::connect(&self.cfg.obs).and_then(|mut c| Ok((c.scenes()?, c.inputs()?))));
+                        }
+                    });
+                    match &self.obs_names {
+                        Some(Ok((scenes, inputs))) => {
+                            ui.horizontal_wrapped(|ui| {
+                                for n in if scene { scenes } else { inputs } {
+                                    ui.selectable_value(target, n.clone(), n);
+                                }
+                            });
+                        }
+                        Some(Err(e)) => {
+                            ui.colored_label(bad, e);
+                        }
+                        None => {}
+                    }
+                }
+                ui.weak("Uses OBS's WebSocket server: enable it in OBS (Tools) and put its password in Settings here.");
+            }
+            Some(Action::Discord { command }) => {
+                ui.horizontal_wrapped(|ui| {
+                    for (k, name) in crate::discord::COMMANDS {
+                        ui.selectable_value(command, k.to_string(), name);
+                    }
+                });
+                ui.weak("Needs the deckd Vencord plugin enabled in Discord.");
             }
             Some(Action::Page { to }) => {
                 ui.horizontal_wrapped(|ui| {
@@ -1024,6 +1108,25 @@ impl App {
             });
             ui.add_space(8.0);
             ui.separator();
+            ui.heading("OBS");
+            ui.weak("For OBS keys. In OBS: Tools > WebSocket Server Settings > Enable, then Show Connect Info for the password. Stored in deck.toml as plain text.");
+            let mut edited = false;
+            ui.horizontal(|ui| {
+                ui.label("Password");
+                edited |= ui.add(egui::TextEdit::singleline(&mut self.cfg.obs.password).password(true).desired_width(200.0)).changed();
+            });
+            ui.horizontal(|ui| {
+                ui.label("Server");
+                edited |= ui.add(egui::TextEdit::singleline(&mut self.cfg.obs.host).desired_width(130.0)).changed();
+                edited |= ui.add(egui::DragValue::new(&mut self.cfg.obs.port).range(1..=65535)).changed();
+            });
+            if edited {
+                crate::obs::configure(&self.cfg.obs);
+                self.obs_names = None;
+                self.changed();
+            }
+            ui.add_space(8.0);
+            ui.separator();
             ui.heading("Animation");
             if ui.checkbox(&mut self.cfg.animate_gifs, "Play GIFs in this window").on_hover_text("Off shows the first frame only. The deck itself always plays them.").changed() {
                 self.changed();
@@ -1271,6 +1374,15 @@ impl App {
                             header_cmd = Some(TileCmd::Clear((col, row)));
                         }
                     });
+                    let mut smart = self.cfg.is_smart(col, row);
+                    if ui.checkbox(&mut smart, "⚡ Smart key").on_hover_text("This key changes with the active window. Pick an app under the deck to set what it shows there.").changed() {
+                        self.cfg.set_smart(col, row, smart);
+                        self.changed();
+                    }
+                    if let Some(p) = self.cfg.profile.and_then(|i| self.cfg.profiles.get(i)) {
+                        let note = if smart { format!("Editing the {} layout", p.name()) } else { "Not a smart key: edits apply everywhere".to_string() };
+                        ui.label(egui::RichText::new(note).size(th.small_size).color(th.warn));
+                    }
                     ui.horizontal_wrapped(|ui| {
                         ui.checkbox(&mut b.pinned, "📌 Pin to all pages").on_hover_text("Shows this key at the same spot on every page. A page's own key there still wins.");
                         if b.pinned && b.page != page {
@@ -1442,9 +1554,19 @@ impl App {
                     None | Some(StateSource::Toggle) => "Tap toggles it",
                     Some(StateSource::OutputMuted) => "Speaker is muted (real state)",
                     Some(StateSource::MicMuted) => "Microphone is muted (real state)",
+                    Some(StateSource::ObsRecording) => "OBS is recording",
+                    Some(StateSource::ObsStreaming) => "OBS is streaming",
+                    Some(StateSource::ObsVirtualcam) => "OBS virtual camera is on",
+                    Some(StateSource::ObsReplay) => "OBS replay buffer is on",
+                    Some(StateSource::ObsScene) => "This button's OBS scene is live",
+                    Some(StateSource::ObsMuted) => "This button's OBS source is muted",
+                    Some(StateSource::DiscordMuted) => "Muted in Discord",
+                    Some(StateSource::DiscordDeafened) => "Deafened in Discord",
+                    Some(StateSource::DiscordStreaming) => "Streaming in Discord",
+                    Some(StateSource::DiscordInVoice) => "In a Discord voice channel",
                 };
                 egui::ComboBox::from_id_salt("state").selected_text(name(b.state)).width(230.0).show_ui(ui, |ui| {
-                    for s in [StateSource::Toggle, StateSource::OutputMuted, StateSource::MicMuted] {
+                    for s in [StateSource::Toggle, StateSource::OutputMuted, StateSource::MicMuted, StateSource::ObsRecording, StateSource::ObsStreaming, StateSource::ObsVirtualcam, StateSource::ObsReplay, StateSource::ObsScene, StateSource::ObsMuted, StateSource::DiscordMuted, StateSource::DiscordDeafened, StateSource::DiscordInVoice, StateSource::DiscordStreaming] {
                         ui.selectable_value(&mut b.state, Some(s), name(Some(s)));
                     }
                 });
@@ -1890,6 +2012,7 @@ pub fn run(path: PathBuf) -> Result<(), String> {
                 show_log: false,
                 saved_at: None,
                 test_msg: None,
+                obs_names: None,
                 drag: None,
                 recording: None,
                 drag_hover: None,

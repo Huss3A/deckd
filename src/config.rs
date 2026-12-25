@@ -201,12 +201,73 @@ pub struct Config {
     /// Glow feedback on the deck's buttons.
     #[serde(default)]
     pub feedback: Feedback,
+    /// OBS WebSocket server used by `obs` actions and states.
+    #[serde(default, skip_serializing_if = "crate::obs::Settings::is_default")]
+    pub obs: crate::obs::Settings,
+    /// Keys ("col,row") that change with the active window. Their normal buttons are the default layout.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub smart: Vec<String>,
+    /// Per-app layouts for the smart keys.
+    #[serde(default, rename = "profile", skip_serializing_if = "Vec::is_empty")]
+    pub profiles: Vec<Profile>,
     /// Text of the label under each icon: font size (deck default is 10).
     #[serde(default, rename = "button")]
     pub buttons: Vec<Button>,
     /// Directory of the config file; relative icon paths resolve against it.
     #[serde(skip)]
     pub base_dir: PathBuf,
+    /// The profile being shown (service) or edited (window, CLI). None = the default layout. Never saved.
+    #[serde(skip)]
+    pub profile: Option<usize>,
+    /// Other profiles that apply right now (service only), most important first: they fill smart keys `profile` leaves alone.
+    #[serde(skip)]
+    pub under: Vec<usize>,
+}
+
+/// Every state a layout can follow, with a title for the window.
+pub fn contexts() -> impl Iterator<Item = &'static (&'static str, &'static str)> {
+    crate::obs::CONTEXTS.iter().chain(&crate::discord::CONTEXTS)
+}
+
+/// The smart keys' layout while a matching window is in front.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct Profile {
+    /// Program name, e.g. "chrome" (case and ".exe" don't matter). Empty = any program (then `title` decides).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub app: String,
+    /// Only when the window title contains this (case does not matter).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title: String,
+    /// A state reported by OBS or a plugin, e.g. "obs:live" (see `contexts`). Then `app` / `title` are not used.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub context: String,
+    /// With `context`: keep this layout while other programs are in front (not only while the plugin's app is).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub anywhere: bool,
+    /// Buttons for smart keys. A smart key without one here shows its default button.
+    #[serde(default, rename = "button", skip_serializing_if = "Vec::is_empty")]
+    pub buttons: Vec<Button>,
+}
+
+impl Profile {
+    pub fn name(&self) -> String {
+        if !self.context.is_empty() {
+            return contexts().find(|c| c.0 == self.context).map_or(self.context.clone(), |c| c.1.to_string());
+        }
+        match (self.app.is_empty(), self.title.is_empty()) {
+            (false, true) => self.app.clone(),
+            (false, false) => format!("{}: {}", self.app, self.title),
+            _ => self.title.clone(),
+        }
+    }
+
+    fn matches(&self, app: &str, title: &str) -> bool {
+        let want = self.app.trim().to_lowercase();
+        let want = want.trim_end_matches(".exe");
+        (want.is_empty() || want == app.to_lowercase().trim_end_matches(".exe"))
+            && title.to_lowercase().contains(&self.title.to_lowercase())
+            && !(want.is_empty() && self.title.is_empty())
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -304,6 +365,26 @@ pub enum StateSource {
     OutputMuted,
     /// Real state: the default microphone is muted (pair it with the `mic_mute` media key).
     MicMuted,
+    /// OBS is recording / streaming / running the virtual camera / running the replay buffer.
+    ObsRecording,
+    ObsStreaming,
+    ObsVirtualcam,
+    ObsReplay,
+    /// The scene named by the button's `obs scene` action is on air.
+    ObsScene,
+    /// The source named by the button's `obs mute` action is muted.
+    ObsMuted,
+    /// Discord voice (through the deckd Vencord plugin).
+    DiscordMuted,
+    DiscordDeafened,
+    DiscordInVoice,
+    DiscordStreaming,
+}
+
+impl StateSource {
+    pub fn is_obs(self) -> bool {
+        matches!(self, Self::ObsRecording | Self::ObsStreaming | Self::ObsVirtualcam | Self::ObsReplay | Self::ObsScene | Self::ObsMuted)
+    }
 }
 
 /// The alternate look of a state-aware button (shown while its state is "on").
@@ -397,6 +478,10 @@ pub enum Action {
     Focus { window: String },
     /// Several actions run in order on their own thread (no pages or nested macros inside).
     Macro { steps: Vec<Action> },
+    /// Control OBS Studio: see `obs::COMMANDS`. `target` is the scene or source name for `scene` / `mute`.
+    Obs { command: String, #[serde(default, skip_serializing_if = "String::is_empty")] target: String },
+    /// Control Discord voice: mute, deafen or leave.
+    Discord { command: String },
 }
 
 pub const MACRO_MAX_STEPS: usize = 50;
@@ -415,6 +500,7 @@ impl Config {
         let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         let mut cfg: Config = toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
         cfg.base_dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+        crate::obs::configure(&cfg.obs);
         // migrate the old single hold / long hold fields into the `holds` list
         for b in &mut cfg.buttons {
             if std::mem::take(&mut b.keep_clock) {
@@ -431,7 +517,8 @@ impl Config {
             return Err(format!("pages must be 1-{MAX_PAGES}"));
         }
         cfg.feedback.validate()?;
-        for b in &cfg.buttons {
+        cfg.check_smart()?;
+        for b in cfg.all_buttons() {
             b.cell()?;
             if !(1..=MAX_PAGES).contains(&b.page) {
                 return Err(format!("button {:?}: page must be 1-{MAX_PAGES}", b.pos));
@@ -480,6 +567,9 @@ impl Config {
 
     /// The button for an index reported by the deck (index = row*5 + col) on a page.
     pub fn button_for_index(&self, page: u8, index: u8) -> Option<&Button> {
+        if let Some(b) = self.profile_button(index % COLS, index / COLS) {
+            return Some(b);
+        }
         let at = |b: &&Button| b.cell().map(|(c, r)| r * COLS + c) == Ok(index);
         self.buttons.iter().filter(at).find(|b| b.page == page).or_else(|| self.buttons.iter().filter(at).find(|b| b.pinned))
     }
@@ -494,14 +584,97 @@ impl Config {
     }
 
     pub fn button_at(&self, page: u8, col: u8, row: u8) -> Option<&Button> {
+        if let Some(b) = self.profile_button(col, row) {
+            return Some(b);
+        }
         let at = |b: &&Button| b.cell() == Ok((col, row));
         // the page's own button, else one pinned to all pages
         self.buttons.iter().filter(at).find(|b| b.page == page).or_else(|| self.buttons.iter().filter(at).find(|b| b.pinned))
     }
 
+    /// Every button, the default layout's and every profile's.
+    pub fn all_buttons(&self) -> impl Iterator<Item = &Button> {
+        self.buttons.iter().chain(self.profiles.iter().flat_map(|p| p.buttons.iter()))
+    }
+
+    pub fn is_smart(&self, col: u8, row: u8) -> bool {
+        self.smart.iter().any(|s| Button { pos: s.clone(), ..Button::default() }.cell() == Ok((col, row)))
+    }
+
+    pub fn set_smart(&mut self, col: u8, row: u8, on: bool) {
+        self.smart.retain(|s| Button { pos: s.clone(), ..Button::default() }.cell() != Ok((col, row)));
+        if on {
+            self.smart.push(format!("{col},{row}"));
+            self.smart.sort_by_key(|s| s.split_once(',').map(|(c, r)| (r.to_string(), c.to_string())));
+        }
+    }
+
+    /// The active profile that defines this smart key: the current one, else the first one under it that has the key.
+    pub fn profile_owner(&self, col: u8, row: u8) -> Option<usize> {
+        if !self.is_smart(col, row) {
+            return None;
+        }
+        let has = |i: &usize| self.profiles.get(*i).is_some_and(|p| p.buttons.iter().any(|b| b.cell() == Ok((col, row))));
+        self.profile.into_iter().chain(self.under.iter().copied()).find(has)
+    }
+
+    /// The active profiles' button for a smart key, if one of them has it (it applies on every page).
+    pub fn profile_button(&self, col: u8, row: u8) -> Option<&Button> {
+        self.profiles[self.profile_owner(col, row)?].buttons.iter().find(|b| b.cell() == Ok((col, row)))
+    }
+
+    /// Every profile that applies to the window in front and the contexts OBS / plugins report, most important first; each
+    /// smart key uses the first one that defines it. In order: contexts while their own app is in front, then the layout for
+    /// this window title, else for this program, then contexts that apply anywhere.
+    pub fn match_profiles(&self, app: &str, title: &str, contexts: &[&str]) -> Vec<usize> {
+        let by_context = |ok: &dyn Fn(&Profile) -> bool| -> Vec<usize> { contexts.iter().filter_map(|x| self.profiles.iter().position(|p| p.context == *x && ok(p))).collect() };
+        let window = |with_title: bool| self.profiles.iter().position(|p| p.context.is_empty() && p.title.is_empty() != with_title && p.matches(app, title));
+        let own_app = |p: &Profile| if p.context.starts_with("obs:") { crate::obs::is_obs(app) } else { crate::discord::is_discord(app) };
+        let mut all = by_context(&own_app);
+        all.extend(window(true).or_else(|| window(false)));
+        all.extend(by_context(&|p| p.anywhere));
+        let mut seen = Vec::new();
+        all.retain(|i| !seen.contains(i) && { seen.push(*i); true });
+        all
+    }
+
+    /// Index of the profile with exactly this app, title and context.
+    pub fn find_profile(&self, app: &str, title: &str, context: &str) -> Option<usize> {
+        self.profiles.iter().position(|p| p.app.eq_ignore_ascii_case(app) && p.title.eq_ignore_ascii_case(title) && p.context == context)
+    }
+
+    pub fn check_smart(&self) -> Result<(), String> {
+        for s in &self.smart {
+            Button { pos: s.clone(), ..Button::default() }.cell().map_err(|e| format!("smart: {e}"))?;
+        }
+        if self.profiles.iter().any(|p| p.app.trim().is_empty() && p.title.trim().is_empty() && p.context.is_empty()) {
+            return Err("a profile needs an app, a title or a context".into());
+        }
+        if let Some(p) = self.profiles.iter().find(|p| !p.context.is_empty() && !contexts().any(|c| c.0 == p.context)) {
+            let names: Vec<&str> = contexts().map(|c| c.0).collect();
+            return Err(format!("unknown context {:?}: use {}", p.context, names.join(", ")));
+        }
+        Ok(())
+    }
+
+    /// Is (col, row) edited in the current profile rather than in the default layout?
+    fn in_profile(&self, col: u8, row: u8) -> bool {
+        self.profile.is_some_and(|i| i < self.profiles.len()) && self.is_smart(col, row)
+    }
+
     /// The button at (col, row) on a page, created empty if it does not exist yet. A pinned button from another page is
     /// returned as it is (editing it edits it everywhere).
     pub fn button_mut(&mut self, page: u8, col: u8, row: u8) -> &mut Button {
+        if self.in_profile(col, row) {
+            // the profile's own copy, started from whatever the key shows now
+            let shown = self.button_at(page, col, row).cloned();
+            let p = &mut self.profiles[self.profile.unwrap_or(0)];
+            let i = p.buttons.iter().position(|b| b.cell() == Ok((col, row))).unwrap_or_else(|| {
+                p.buttons.push(Button { page: 1, pinned: false, pos: format!("{col},{row}"), ..shown.unwrap_or_default() });
+                p.buttons.len() - 1
+            });
+            return &mut p.buttons[i];
+        }
         let own = self.buttons.iter().position(|b| b.page == page && b.cell() == Ok((col, row)));
         let i = match own.or_else(|| self.buttons.iter().position(|b| b.pinned && b.cell() == Ok((col, row)))) {
             Some(i) => i,
@@ -514,6 +687,19 @@ impl Config {
     }
 
     pub fn clear_button(&mut self, page: u8, col: u8, row: u8) {
+        if self.in_profile(col, row) {
+            // clearing the profile's own key goes back to the default; clearing an inherited one blanks it for this app
+            let had_own = self.profile_button(col, row).is_some();
+            let p = &mut self.profiles[self.profile.unwrap_or(0)];
+            p.buttons.retain(|b| b.cell() != Ok((col, row)));
+            if !had_own && self.button_at(page, col, row).is_some() {
+                self.button_mut(page, col, row);
+                let p = &mut self.profiles[self.profile.unwrap_or(0)];
+                p.buttons.retain(|b| b.cell() != Ok((col, row)));
+                p.buttons.push(Button { page: 1, pos: format!("{col},{row}"), ..Button::default() });
+            }
+            return;
+        }
         let had_own = self.buttons.iter().any(|b| b.page == page && b.cell() == Ok((col, row)));
         self.buttons.retain(|b| !(b.page == page && b.cell() == Ok((col, row))));
         // clearing a key that only shows because it is pinned elsewhere: leave an empty key on this page instead
@@ -535,7 +721,7 @@ impl Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { brightness: default_brightness(), pages: 1, glyph_font: default_font(), animate_gifs: true, weather_city: String::new(), weather_fahrenheit: false, round_icons: true, feedback: Feedback::default(), buttons: Vec::new(), base_dir: PathBuf::new() }
+        Config { brightness: default_brightness(), pages: 1, glyph_font: default_font(), animate_gifs: true, weather_city: String::new(), weather_fahrenheit: false, round_icons: true, feedback: Feedback::default(), obs: Default::default(), smart: Vec::new(), profiles: Vec::new(), buttons: Vec::new(), base_dir: PathBuf::new(), profile: None, under: Vec::new() }
     }
 }
 
@@ -552,6 +738,14 @@ impl Button {
         match top {
             Some(t) => self.holds.iter().filter(|h| h.ms == t).collect(),
             None => Vec::new(),
+        }
+    }
+
+    /// The scene / source named by this button's tap action, when that is `obs <command>`.
+    pub fn obs_target(&self, command: &str) -> Option<&str> {
+        match &self.action {
+            Some(Action::Obs { command: c, target }) if c == command => Some(target),
+            _ => None,
         }
     }
 
@@ -622,3 +816,97 @@ impl Button {
 
 pub const SAMPLE: &str = include_str!("../deck.sample.toml");
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SMART: &str = r##"
+smart = ["0,0", "1,0"]
+[[button]]
+pos = "0,0"
+label = "Default A"
+[[button]]
+pos = "1,0"
+label = "Default B"
+[[button]]
+pos = "2,0"
+label = "Fixed"
+[[profile]]
+app = "chrome"
+[[profile.button]]
+pos = "0,0"
+label = "Chrome A"
+[[profile]]
+app = "chrome"
+title = "YouTube"
+[[profile.button]]
+pos = "0,0"
+label = "Video"
+"##;
+
+    fn label(c: &Config, col: u8) -> Option<&str> {
+        c.button_at(1, col, 0).and_then(|b| b.label.as_deref())
+    }
+
+    #[test]
+    fn smart_keys_follow_the_window() {
+        let mut c: Config = toml::from_str(SMART).unwrap();
+        assert_eq!(c.match_profiles("Chrome.exe", "Inbox", &[]), [0]);
+        assert_eq!(c.match_profiles("chrome", "cats - YouTube", &[]), [1]);
+        assert!(c.match_profiles("notepad", "YouTube", &[]).is_empty());
+        c.profile = Some(0);
+        assert_eq!((label(&c, 0), label(&c, 1), label(&c, 2)), (Some("Chrome A"), Some("Default B"), Some("Fixed")));
+        assert_eq!(c.button_for_index(1, 0).and_then(|b| b.label.as_deref()), Some("Chrome A"));
+    }
+
+    #[test]
+    fn plugin_contexts() {
+        let mut c: Config = toml::from_str(SMART).unwrap();
+        c.profiles.push(Profile { context: "discord:call".into(), ..Default::default() });
+        assert_eq!(c.match_profiles("discord", "", &["discord:call"]), [2]);
+        assert!(c.match_profiles("discord", "", &[]).is_empty());
+        assert!(c.match_profiles("game", "", &["discord:call"]).is_empty());
+        c.profiles[2].anywhere = true;
+        assert_eq!(c.match_profiles("game", "", &["discord:call"]), [2]);
+        assert_eq!(c.match_profiles("chrome", "", &["discord:call"]), [0, 2]); // the front app's own layout wins
+        assert!(c.check_smart().is_ok());
+        c.profiles[2].context = "discord:nope".into();
+        assert!(c.check_smart().is_err());
+    }
+
+    #[test]
+    fn layouts_that_apply_together_share_the_smart_keys() {
+        let mut c: Config = toml::from_str(SMART).unwrap();
+        let key = |pos: &str, label: &str| Button { pos: pos.into(), label: Some(label.into()), ..Button::default() };
+        c.profiles.push(Profile { context: "discord:call".into(), anywhere: true, buttons: vec![key("0,0", "Mute")], ..Default::default() });
+        c.profiles.push(Profile { context: "obs:live".into(), buttons: vec![key("0,0", "Stop"), key("1,0", "BRB")], ..Default::default() });
+        assert!(c.check_smart().is_ok());
+        assert!(c.match_profiles("game", "", &["obs:live"]).is_empty());
+        assert_eq!(c.match_profiles("obs64.exe", "", &["obs:live"]), [3]);
+        c.profiles[3].anywhere = true;
+        let mut both = c.match_profiles("game", "", &["discord:call", "obs:live"]);
+        assert_eq!(both, [2, 3]);
+        c.profile = Some(both.remove(0));
+        c.under = both;
+        // each key comes from the first layout that has it; keys that are not smart never change
+        assert_eq!((label(&c, 0), label(&c, 1), label(&c, 2)), (Some("Mute"), Some("BRB"), Some("Fixed")));
+        assert_eq!((c.profile_owner(0, 0), c.profile_owner(1, 0), c.profile_owner(2, 0)), (Some(2), Some(3), None));
+    }
+
+    #[test]
+    fn editing_a_profile_leaves_the_default_alone() {
+        let mut c: Config = toml::from_str(SMART).unwrap();
+        c.profile = Some(0);
+        c.button_mut(1, 1, 0).label = Some("Chrome B".into()); // smart: stored in the profile
+        c.button_mut(1, 2, 0).label = Some("Still fixed".into()); // not smart: the default layout
+        c.clear_button(1, 0, 0); // own profile key: back to the default
+        assert_eq!((label(&c, 0), label(&c, 1)), (Some("Default A"), Some("Chrome B")));
+        c.clear_button(1, 0, 0); // inherited key: blank for this app only
+        assert_eq!(label(&c, 0), None);
+        c.profile = None;
+        assert_eq!((label(&c, 0), label(&c, 1), label(&c, 2)), (Some("Default A"), Some("Default B"), Some("Still fixed")));
+        let back: Config = toml::from_str(&toml::to_string_pretty(&c).unwrap()).unwrap();
+        assert_eq!((back.smart.len(), back.profiles.len(), back.profiles[0].buttons.len()), (2, 2, 2));
+    }
+}

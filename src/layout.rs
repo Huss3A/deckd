@@ -521,7 +521,8 @@ fn text_w(font: &FontVec, text: &str, size: f32) -> Result<f32, String> {
 
 /// The glyph font, read once and cached (live faces redraw every second or so).
 fn load_font(cfg: &Config) -> Result<Option<Arc<FontVec>>, String> {
-    load_font_for(cfg, &cfg.buttons)
+    let all: Vec<Button> = cfg.all_buttons().cloned().collect();
+    load_font_for(cfg, &all)
 }
 
 fn load_font_for(cfg: &Config, buttons: &[Button]) -> Result<Option<Arc<FontVec>>, String> {

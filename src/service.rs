@@ -29,6 +29,8 @@ pub struct Status {
     pub config_error: Option<String>,
     /// Page currently shown on the deck (1-based, 0 = not connected yet).
     pub page: u8,
+    /// Name of the app profile the smart keys show (None = default layout).
+    pub profile: Option<String>,
     /// Rim color currently shown on each deck button (None = plain tile); the window mirrors it.
     pub rims: [Option<[u8; 3]>; 14],
 }
@@ -147,7 +149,8 @@ fn status_writer(config: PathBuf, ctx: Ctx) {
             let s = ctx.status.lock().unwrap_or_else(|e| e.into_inner());
             (s.connected, s.info.clone(), s.page, s.config_error.clone())
         };
-        let body = serde_json::json!({ "pid": std::process::id(), "connected": connected, "info": info, "page": page, "config_error": err, "config": config.display().to_string() }).to_string();
+        let profile = ctx.status.lock().unwrap_or_else(|e| e.into_inner()).profile.clone();
+        let body = serde_json::json!({ "pid": std::process::id(), "connected": connected, "info": info, "page": page, "profile": profile, "config_error": err, "config": config.display().to_string() }).to_string();
         if body != last || written.elapsed() >= Duration::from_secs(2) {
             let doc = serde_json::json!({ "updated_ms": chrono::Local::now().timestamp_millis(), "state": serde_json::from_str::<serde_json::Value>(&body).unwrap_or_default() });
             let tmp = path.with_extension("tmp");
@@ -261,16 +264,21 @@ fn make_live(sampler: &crate::sysstats::Sampler, anim_start: Instant, active: [b
     layout::Live { now: chrono::Local::now(), stats: sampler.stats(), tick_ms: anim_start.elapsed().as_millis() as u64, active }
 }
 
-/// Buttons (page, index) whose `toggle` state is currently "on".
-static TOGGLES: Mutex<Vec<(u8, u8)>> = Mutex::new(Vec::new());
+/// Which layout a key's button comes from (a profile's key has its own toggle state).
+fn layout_of(cfg: &Config, index: u8) -> Option<usize> {
+    cfg.profile_owner(index % 5, index / 5)
+}
 
-fn flip_toggle(page: u8, index: u8) {
+/// Buttons (page, index, profile) whose `toggle` state is currently "on".
+static TOGGLES: Mutex<Vec<(u8, u8, Option<usize>)>> = Mutex::new(Vec::new());
+
+fn flip_toggle(page: u8, index: u8, layout: Option<usize>) {
     let mut t = TOGGLES.lock().unwrap_or_else(|e| e.into_inner());
-    match t.iter().position(|&k| k == (page, index)) {
+    match t.iter().position(|&k| k == (page, index, layout)) {
         Some(p) => {
             t.remove(p);
         }
-        None => t.push((page, index)),
+        None => t.push((page, index, layout)),
     }
 }
 
@@ -278,12 +286,14 @@ fn flip_toggle(page: u8, index: u8) {
 struct SysState {
     out_muted: bool,
     mic_muted: bool,
+    obs: crate::obs::State,
+    discord: crate::discord::State,
     polled: Instant,
 }
 
 impl SysState {
     fn new() -> SysState {
-        SysState { out_muted: false, mic_muted: false, polled: Instant::now() - Duration::from_secs(5) }
+        SysState { out_muted: false, mic_muted: false, obs: Default::default(), discord: Default::default(), polled: Instant::now() - Duration::from_secs(5) }
     }
 
     /// Poll the audio devices (about 3 times a second), but only when a button on this page follows them.
@@ -298,6 +308,13 @@ impl SysState {
         if uses(StateSource::MicMuted) {
             self.mic_muted = crate::audio::muted(crate::audio::Kind::Mic).unwrap_or(self.mic_muted);
         }
+        // OBS is only polled while a button on this page, or a smart-key layout, follows it
+        let on_page: Vec<_> = (0..14u8).filter_map(|i| cfg.button_for_index(page, i)).collect();
+        if on_page.iter().any(|b| b.state_source().is_some_and(StateSource::is_obs)) || cfg.profiles.iter().any(|p| p.context.starts_with("obs:")) {
+            let sources = on_page.iter().filter_map(|b| b.obs_target("mute").map(String::from)).collect();
+            self.obs = crate::obs::state(sources);
+        }
+        self.discord = crate::discord::state();
         self.polled = Instant::now();
     }
 }
@@ -307,10 +324,21 @@ fn compute_active(cfg: &Config, page: u8, sys: &SysState) -> [bool; 14] {
     let toggles = TOGGLES.lock().unwrap_or_else(|e| e.into_inner());
     let mut a = [false; 14];
     for (i, slot) in a.iter_mut().enumerate() {
-        *slot = match cfg.button_for_index(page, i as u8).and_then(|b| b.state_source()) {
-            Some(StateSource::Toggle) => toggles.contains(&(page, i as u8)),
+        let button = cfg.button_for_index(page, i as u8);
+        *slot = match button.and_then(|b| b.state_source()) {
+            Some(StateSource::Toggle) => toggles.contains(&(page, i as u8, layout_of(cfg, i as u8))),
             Some(StateSource::OutputMuted) => sys.out_muted,
             Some(StateSource::MicMuted) => sys.mic_muted,
+            Some(StateSource::ObsRecording) => sys.obs.recording,
+            Some(StateSource::ObsStreaming) => sys.obs.streaming,
+            Some(StateSource::ObsVirtualcam) => sys.obs.virtualcam,
+            Some(StateSource::ObsReplay) => sys.obs.replay,
+            Some(StateSource::ObsScene) => button.and_then(|b| b.obs_target("scene").or(b.obs_target("scene_toggle"))) == Some(sys.obs.scene.as_str()),
+            Some(StateSource::ObsMuted) => button.and_then(|b| b.obs_target("mute")).is_some_and(|t| sys.obs.muted.get(t) == Some(&true)),
+            Some(StateSource::DiscordMuted) => sys.discord.muted || sys.discord.deafened,
+            Some(StateSource::DiscordDeafened) => sys.discord.deafened,
+            Some(StateSource::DiscordInVoice) => sys.discord.in_voice,
+            Some(StateSource::DiscordStreaming) => sys.discord.streaming,
             None => false,
         };
     }
@@ -330,6 +358,15 @@ fn run_action(action: &Action, page: u8, cfg: &Config, ctx: &Ctx) -> Option<u8> 
     }
     if let Action::Print { text } = action {
         ctx.log(format!("PRINT: {text}"));
+        return None;
+    }
+    if matches!(action, Action::Obs { .. }) {
+        let (action, ctx) = (action.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            if let Err(e) = actions::execute(&action) {
+                ctx.log(format!("action failed: {e}"));
+            }
+        });
         return None;
     }
     if matches!(action, Action::Macro { .. } | Action::Delay { .. } | Action::Text { .. }) {
@@ -414,7 +451,7 @@ fn fire(which: Fire, index: u8, page: u8, cfg: &Config, ctx: &Ctx, glow: &mut Gl
         Some(a) => {
             ctx.log(format!("button {index} {gesture} detected -> {a:?}"));
             if matches!(which, Fire::Single) && cfg.button_for_index(page, index).and_then(|b| b.state_source()) == Some(StateSource::Toggle) {
-                flip_toggle(page, index); // the alternate look follows the tap
+                flip_toggle(page, index, layout_of(cfg, index)); // the alternate look follows the tap
             }
             glow.push((index, match which {
                 Fire::Single => Glow::Tap,
@@ -428,6 +465,31 @@ fn fire(which: Fire, index: u8, page: u8, cfg: &Config, ctx: &Ctx, glow: &mut Gl
             None
         }
     }
+}
+
+/// Point the smart keys at the profiles for `app` (the window in front) and for what OBS / Discord are doing. Returns whether
+/// any key looks different now.
+fn use_profile(cfg: &mut Config, page: u8, app: &Option<(String, String)>, sys: &SysState, ctx: &Ctx) -> bool {
+    let (exe, title) = app.as_ref().map_or(("", ""), |(e, t)| (e.as_str(), t.as_str()));
+    let mut contexts = sys.obs.contexts();
+    contexts.extend(crate::discord::state().contexts());
+    let mut next = cfg.match_profiles(exe, title, &contexts).into_iter();
+    let (next, under) = (next.next(), next.collect::<Vec<_>>());
+    let smart_keys = |c: &Config| -> Vec<String> {
+        (0..14u8).filter(|i| c.is_smart(i % 5, i / 5)).map(|i| serde_json::to_string(&c.button_for_index(page, i)).unwrap_or_default()).collect()
+    };
+    let before = smart_keys(cfg);
+    let changed = cfg.profile != next || cfg.under != under;
+    cfg.profile = next;
+    cfg.under = under;
+    if changed {
+        let names: Vec<String> = cfg.profile.iter().chain(&cfg.under).map(|&i| cfg.profiles[i].name()).collect();
+        let name = (!names.is_empty()).then(|| names.join(" + "));
+        ctx.log(format!("smart keys: {}", name.as_deref().unwrap_or("default")));
+        emit("profile", serde_json::json!({ "profile": name }));
+        ctx.with(|s| s.profile = name);
+    }
+    before != smart_keys(cfg)
 }
 
 /// One connected session. Returns an error when the deck goes away.
@@ -450,6 +512,13 @@ fn session(cfg: &mut Config, path: &Path, seen: &mut Option<SystemTime>, ctx: &C
         let anim_start = Instant::now();
         let mut last_sample = Instant::now();
         let mut sys = SysState::new();
+        // the last window that was in front (other than deckd's own): the smart keys follow it
+        let mut app = actions::foreground_app();
+        let mut last_app = Instant::now();
+        cfg.profile = None;
+        cfg.under.clear();
+        ctx.with(|s| s.profile = None);
+        use_profile(cfg, page, &app, &sys, ctx);
         sys.poll(cfg, page);
         let mut live = make_live(&sampler, anim_start, compute_active(cfg, page, &sys));
         upload_layout(&dev, cfg, page, ctx, &live)?;
@@ -477,6 +546,25 @@ fn session(cfg: &mut Config, path: &Path, seen: &mut Option<SystemTime>, ctx: &C
             if last_sample.elapsed() >= Duration::from_secs(1) {
                 last_sample = Instant::now();
                 sampler.sample();
+            }
+            // smart keys follow the active window, but never change under a finger or between the taps of a double tap
+            if last_app.elapsed() >= Duration::from_millis(250) {
+                last_app = Instant::now();
+                if let Some(front) = actions::foreground_app() {
+                    app = Some(front);
+                }
+                let busy = (0..14usize).any(|i| cfg.is_smart(i as u8 % 5, i as u8 / 5) && (keys[i].down.is_some() || keys[i].tap_at.is_some()));
+                if !busy && use_profile(cfg, page, &app, &sys, ctx) {
+                    glow_until = [None; 14];
+                    glow_q.clear();
+                    sys.polled = Instant::now() - Duration::from_secs(5);
+                    sys.poll(cfg, page);
+                    live.active = compute_active(cfg, page, &sys);
+                    upload_layout(&dev, cfg, page, ctx, &live)?;
+                    last_draw = [Instant::now(); 14];
+                    last_frame = [None; 14];
+                    last_active = live.active;
+                }
             }
             sys.poll(cfg, page);
             live = make_live(&sampler, anim_start, compute_active(cfg, page, &sys));
@@ -539,6 +627,8 @@ fn session(cfg: &mut Config, path: &Path, seen: &mut Option<SystemTime>, ctx: &C
                     match Config::load(path) {
                         Ok(new_cfg) => {
                             *cfg = new_cfg;
+                            ctx.with(|s| s.profile = None);
+                            use_profile(cfg, page, &app, &sys, ctx);
                             if page > cfg.page_count() {
                                 page = 1;
                                 ctx.with(|s| s.page = page);
@@ -787,6 +877,10 @@ pub fn run(path: PathBuf, ctx: Ctx) {
         }
     };
     ctx.log(format!("service started ({})", path.display()));
+    {
+        let c = ctx.clone();
+        crate::discord::start(move |m| c.log(m));
+    }
     {
         let (p, c) = (path.clone(), ctx.clone());
         std::thread::spawn(move || status_writer(p, c));

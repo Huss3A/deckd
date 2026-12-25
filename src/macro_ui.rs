@@ -105,6 +105,8 @@ fn meta(a: &Action, th: &Theme) -> Meta {
             let (g, n) = media_name(key);
             Meta { glyph: g, accent: hue(th, -45.0), title: "Media", summary: n.to_string() }
         }
+        Action::Obs { command, target } => Meta { glyph: "⏺", accent: hue(th, 200.0), title: "OBS", summary: format!("{} {target}", crate::obs::COMMANDS.iter().find(|c| c.0 == command).map_or(command.as_str(), |c| c.1)).trim_end().to_string() },
+        Action::Discord { command } => Meta { glyph: "🎧", accent: hue(th, -100.0), title: "Discord", summary: crate::discord::COMMANDS.iter().find(|c| c.0 == command).map_or(command.clone(), |c| c.1.to_string()) },
         Action::Delay { ms } => Meta { glyph: "⏱", accent: th.warn, title: "Wait", summary: fmt_ms(*ms as f32) },
         Action::Print { text } => Meta { glyph: "💬", accent: th.text_dim, title: "Print", summary: format!("\"{text}\"") },
         Action::Focus { window } => Meta {
@@ -159,7 +161,7 @@ fn fade(c: Color32, k: f32) -> Color32 {
 }
 
 /// A new step of the given kind (index into `PICK`).
-const PICK: [(&str, &str, &str); 8] = [
+const PICK: [(&str, &str, &str); 10] = [
     ("Hotkey", "Press a key combination", "keys shortcut ctrl key combo"),
     ("Type text", "Type a phrase into the focused window", "text write type paste"),
     ("Media", "Volume, mute, play / pause, mic", "volume mute mic music audio sound"),
@@ -168,6 +170,8 @@ const PICK: [(&str, &str, &str); 8] = [
     ("Wait", "Pause before the next step", "delay sleep pause wait time"),
     ("Print", "Write a message to the log", "log debug message print test"),
     ("Focus window", "Bring a window to the front, as if you clicked it", "window focus select switch activate click front app"),
+    ("OBS", "Record, stream, scenes, sources", "obs record stream scene mute replay camera"),
+    ("Discord", "Mute, deafen, leave voice", "discord vencord voice mute deafen leave call"),
 ];
 
 fn new_step(kind: usize) -> Action {
@@ -179,6 +183,8 @@ fn new_step(kind: usize) -> Action {
         4 => Action::Open { target: String::new() },
         5 => Action::Delay { ms: 250 },
         7 => Action::Focus { window: String::new() },
+        8 => Action::Obs { command: "record".into(), target: String::new() },
+        9 => Action::Discord { command: "mute".into() },
         _ => Action::Print { text: "step".into() },
     }
 }

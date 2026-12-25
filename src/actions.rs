@@ -100,6 +100,8 @@ pub fn validate(action: &Action) -> Result<(), String> {
             n if n.parse::<u8>().is_ok_and(|p| (1..=crate::config::MAX_PAGES).contains(&p)) => Ok(()),
             other => Err(format!("bad page target {other:?}: use next, prev, home or a page number 1-{}", crate::config::MAX_PAGES)),
         },
+        Action::Obs { command, target } => crate::obs::validate(command, target),
+        Action::Discord { command } => crate::discord::validate(command),
         Action::Focus { window } if window.trim().is_empty() => Err("focus action needs a window title or program name".into()),
         Action::Delay { ms } if !(10..=60_000).contains(ms) => Err(format!("delay {ms} ms must be 10-60000")),
         Action::Text { text } if text.is_empty() => Err("text step is empty".into()),
@@ -153,6 +155,40 @@ fn type_text(text: &str) {
         }
         press(&seq);
         std::thread::sleep(std::time::Duration::from_millis(4));
+    }
+}
+
+/// The window in front as (program name without ".exe", title). None for deckd's own window (so editing the deck
+/// doesn't change what it shows) or when nothing is in front.
+pub fn foreground_app() -> Option<(String, String)> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId};
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == std::process::id() {
+            return None;
+        }
+        let mut buf = [0u16; 512];
+        let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        let title = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+        let mut exe = String::new();
+        let h = OpenProcess(0x1000, 0, pid); // PROCESS_QUERY_LIMITED_INFORMATION
+        if !h.is_null() {
+            let mut path = [0u16; 520];
+            let mut len = path.len() as u32;
+            if QueryFullProcessImageNameW(h, 0, path.as_mut_ptr(), &mut len) != 0 {
+                let full = String::from_utf16_lossy(&path[..len as usize]);
+                exe = full.rsplit('\\').next().unwrap_or("").to_lowercase().trim_end_matches(".exe").to_string();
+            }
+            CloseHandle(h);
+        }
+        Some((exe, title))
     }
 }
 
@@ -353,6 +389,8 @@ fn execute_single(action: &Action, log: &dyn Fn(String)) -> Result<(), String> {
             log(format!("focused window {title:?}"));
         }
         Action::Print { text } => log(format!("PRINT: {text}")),
+        Action::Obs { command, target } => crate::obs::run(command, target)?,
+        Action::Discord { command } => crate::discord::run(command)?,
         // handled in execute_logged
         Action::Delay { .. } | Action::Text { .. } | Action::Macro { .. } => unreachable!(),
     }

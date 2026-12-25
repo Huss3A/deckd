@@ -106,6 +106,45 @@ in memory only), `output_muted` (the default speaker is muted: follows the `mute
 button is `action = media mic_mute` + `state = "mic_muted"`. Window: "Alternate look" with one-click Mic mute / Speaker mute presets.
 CLI: `deckd set 0,0 --action-type media --key mic_mute --state mic_muted --alt-label "Mic MUTED" --alt-color "#b62324"`,
 `deckd preview --alt` renders the alternate looks, `deckd audio` prints the current mute states (read-only).
+**OBS:** action `obs {command, target}` with `record`, `record_pause`, `stream`, `stop`, `scene`, `scene_toggle`, `mute`,
+`virtualcam`, `replay_buffer` or `save_replay` (`target` = the scene or source name for the scene commands / `mute`). `stop` ends
+whichever of stream and recording is running and never starts one; `scene_toggle` goes to the scene, and back to the previous
+one when it is already on air. It uses the WebSocket server built into OBS 28+:
+enable it under Tools > WebSocket Server Settings and enter its password in deckd's Settings (or `[obs] password = "..."`,
+stored as plain text). States `obs_recording`, `obs_streaming`, `obs_virtualcam`, `obs_replay`, `obs_scene` and `obs_muted`
+give a key an alternate look that follows OBS. CLI:
+`deckd set 0,0 --action-type obs --obs scene --target Game --state obs_scene --alt-color "#b62324"`.
+
+**Discord (through Vencord):** action `discord {command}` with `mute`, `deafen`, `leave`, `share_game` (the game or app Discord detects) or `share_screen` (screen 1), the last two
+toggling the stream, and states `discord_muted`, `discord_streaming`,
+`discord_deafened`, `discord_in_voice`. It needs the plugin in `tools/vencord-deckd`: build Vencord from source with that
+folder copied to `src/userplugins/deckd`, install that build, and enable "deckd" in Vencord's plugin list. The plugin connects
+to deckd on `127.0.0.1:4457` (only Discord's pages are accepted), so the deckd window or `serve` must be running.
+CLI: `deckd set 1,0 --action-type discord --discord mute --state discord_muted --alt-color "#b62324"`.
+
+**Smart keys (follow the active window):** pick some keys to be smart, then give apps their own buttons for them. The
+other keys never change, and an app without a layout shows the default buttons. Window: select a key and tick "⚡ Smart key",
+then use the "⚡ Smart keys" row under the deck ("+ App" lists open programs). In `deck.toml`:
+```toml
+smart = ["0,2", "1,2"]
+[[profile]]
+app = "chrome"            # program name; add title = "YouTube" to match only those windows
+[[profile.button]]
+pos = "0,2"
+label = "New tab"
+action = { type = "hotkey", keys = "ctrl+t" }
+```
+CLI: `deckd smart add 0,2 1,2`, `deckd set 0,2 --app chrome --label "New tab" --action-type hotkey --keys ctrl+t`,
+`deckd profiles`, `deckd profiles remove --app chrome`; `get`, `clear`, `press` and `preview` take `--app` too.
+**Plugin contexts:** a layout can follow a state a plugin reports instead of a program: `context = "discord:call"`,
+`"discord:streaming"` or `"discord:dm"` (from the Vencord plugin; window: "+ When…"). It applies while Discord is in front,
+or everywhere with `anywhere = true`, where a front app's own layout still wins. CLI: `set 0,2 --context discord:call
+--anywhere ...`. OBS works the same way without a plugin: `"obs:live"` (streaming or recording), `"obs:streaming"`,
+`"obs:recording"`. Layouts that apply at the same time share the smart keys: each key uses the most important layout that
+defines it (own app in front, then the front app's layout, then `anywhere` ones, OBS before Discord).
+While deckd's own window is in front the keys keep the last app's layout. Store apps may all report as
+`applicationframehost`, so match those by `title`.
+
 **Pages:** top-level `pages = N` (1-9) and `page = 2` on a button (omitted = page 1). A `page` action on a button switches
 the deck to another page (the service re-uploads that page's layout, ~1 s). Put a "back" button on each later page yourself.
 

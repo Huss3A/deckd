@@ -19,6 +19,20 @@ fn media(k: &str) -> Action {
     Action::Media { key: k.into() }
 }
 
+fn obs(command: &str) -> Action {
+    Action::Obs { command: command.into(), target: String::new() }
+}
+
+fn discord(command: &str) -> Action {
+    Action::Discord { command: command.into() }
+}
+
+/// A red "on" look for a state that follows OBS or Discord.
+fn lit(b: &mut Button, state: StateSource, label: &str) {
+    b.state = Some(state);
+    b.alt = Some(Alt { label: Some(label.into()), color: Some("#b62324".into()), ..Alt::default() });
+}
+
 fn mic_state(b: &mut Button) {
     b.state = Some(StateSource::MicMuted);
     b.label = Some("Mic ON".into());
@@ -51,6 +65,19 @@ pub(super) fn presets() -> Vec<Preset> {
         Preset { name: "Copy, then paste", hint: "Ctrl+C, wait, Ctrl+V", cat: "Macros", glyph: "⎘", label: "Copy>Paste", color: "#8d4bd6", make: || Action::Macro { steps: vec![Action::Hotkey { keys: "ctrl+c".into() }, Action::Delay { ms: 150 }, Action::Hotkey { keys: "ctrl+v".into() }] }, extra: None },
         Preset { name: "Next page", hint: "Switch the deck page", cat: "Deck", glyph: "→", label: "Next", color: "#3b4a63", make: || Action::Page { to: "next".into() }, extra: None },
         Preset { name: "Previous page", hint: "Switch the deck page", cat: "Deck", glyph: "←", label: "Back", color: "#3b4a63", make: || Action::Page { to: "prev".into() }, extra: None },
+        // ---- OBS ----
+        Preset { name: "Record", hint: "Start / stop OBS recording, turns red while on", cat: "OBS", glyph: "⏺", label: "Record", color: "#3b4a63", make: || obs("record"), extra: Some(|b| lit(b, StateSource::ObsRecording, "REC")) },
+        Preset { name: "Stream", hint: "Go live / end the stream", cat: "OBS", glyph: "📡", label: "Stream", color: "#3b4a63", make: || obs("stream"), extra: Some(|b| lit(b, StateSource::ObsStreaming, "LIVE")) },
+        Preset { name: "OBS scene", hint: "Switch scene, lights up while it is live", cat: "OBS", glyph: "🎬", label: "Scene", color: "#3b4a63", make: || obs("scene"), extra: Some(|b| lit(b, StateSource::ObsScene, "Scene")) },
+        Preset { name: "OBS source mute", hint: "Mute a source in OBS", cat: "OBS", glyph: "🎤", label: "Source", color: "#1f6f3a", make: || obs("mute"), extra: Some(|b| lit(b, StateSource::ObsMuted, "MUTED")) },
+        Preset { name: "Virtual camera", hint: "OBS virtual camera on / off", cat: "OBS", glyph: "📷", label: "Cam", color: "#3b4a63", make: || obs("virtualcam"), extra: Some(|b| lit(b, StateSource::ObsVirtualcam, "Cam ON")) },
+        pr("Save replay", "Saves OBS's replay buffer (start the buffer first)", "OBS", "💾", "Replay", "#3b4a63", || obs("save_replay")),
+        // ---- Discord ----
+        Preset { name: "Discord mute", hint: "Toggle your mic in Discord", cat: "Discord", glyph: "🎙", label: "Discord", color: "#5865f2", make: || discord("mute"), extra: Some(|b| lit(b, StateSource::DiscordMuted, "MUTED")) },
+        Preset { name: "Discord deafen", hint: "Toggle deafen", cat: "Discord", glyph: "🎧", label: "Deafen", color: "#5865f2", make: || discord("deafen"), extra: Some(|b| lit(b, StateSource::DiscordDeafened, "DEAF")) },
+        Preset { name: "Discord share game", hint: "Stream the game or app Discord detects; press again to stop", cat: "Discord", glyph: "🎮", label: "Share game", color: "#5865f2", make: || discord("share_game"), extra: Some(|b| lit(b, StateSource::DiscordStreaming, "LIVE")) },
+        Preset { name: "Discord share screen", hint: "Stream screen 1; press again to stop", cat: "Discord", glyph: "🖥", label: "Screen 1", color: "#5865f2", make: || discord("share_screen"), extra: Some(|b| lit(b, StateSource::DiscordStreaming, "LIVE")) },
+        pr("Leave voice", "Disconnect from the voice channel", "Discord", "📞", "Leave", "#b62324", || discord("leave")),
         // ---- more media / audio ----
         pr("Stop", "Stop playback", "Media", "⏹", "Stop", "#2563d6", || media("stop")),
         // ---- Windows ----
@@ -152,7 +179,7 @@ fn pr(name: &'static str, hint: &'static str, cat: &'static str, glyph: &'static
     Preset { name, hint, cat, glyph, label, color, make, extra: None }
 }
 
-const CATS: [&str; 9] = ["All", "Audio", "Media", "Windows", "Apps", "Keys", "Browser", "Macros", "Deck"];
+const CATS: [&str; 11] = ["All", "OBS", "Discord", "Audio", "Media", "Windows", "Apps", "Keys", "Browser", "Macros", "Deck"];
 
 impl App {
     fn panel_card(th: &Theme) -> egui::Frame {
@@ -165,7 +192,8 @@ impl App {
 
     fn apply_preset(&mut self, cell: (u8, u8), p: &Preset) {
         let page = self.page;
-        let mut b = self.cfg.button_at(page, cell.0, cell.1).cloned().unwrap_or(Button { page, pos: format!("{},{}", cell.0, cell.1), ..Button::default() });
+        let inherited = self.cfg.profile.is_some() && self.cfg.is_smart(cell.0, cell.1) && self.cfg.profile_button(cell.0, cell.1).is_none();
+        let mut b = self.cfg.button_at(page, cell.0, cell.1).filter(|_| !inherited).cloned().unwrap_or(Button { page, pos: format!("{},{}", cell.0, cell.1), ..Button::default() });
         b.action = Some((p.make)());
         if b.label.is_none() {
             b.label = Some(p.label.into());
@@ -334,6 +362,76 @@ impl App {
         }
     }
 
+    /// Which layout the deck grid shows and edits: the default one, or the smart keys for one app.
+    fn profile_bar(&mut self, ui: &mut egui::Ui) {
+        let th = self.styles.theme.clone();
+        let live = self.svc.status.lock().ok().and_then(|s| s.profile.clone());
+        let names: Vec<String> = self.cfg.profiles.iter().map(|p| p.name()).collect();
+        let mut add = None;
+        let mut add_context = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("⚡ Smart keys:").size(th.small_size).color(th.text_dim));
+            if ui.selectable_label(self.cfg.profile.is_none(), "Default").clicked() {
+                self.cfg.profile = None;
+            }
+            for (i, n) in names.iter().enumerate() {
+                let text = if live.as_ref().is_some_and(|l| l.split(" + ").any(|x| x == n)) { format!("{n} ●") } else { n.clone() };
+                if ui.selectable_label(self.cfg.profile == Some(i), text).clicked() {
+                    self.cfg.profile = Some(i);
+                }
+            }
+            ui.menu_button("+ App", |ui| {
+                ui.set_max_width(320.0);
+                ui.weak("Open windows:");
+                let mut seen = Vec::new();
+                egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                    for (title, exe) in actions::list_windows() {
+                        let app = exe.to_lowercase().trim_end_matches(".exe").to_string();
+                        if app.is_empty() || app == "deckd" || seen.contains(&app) {
+                            continue;
+                        }
+                        seen.push(app.clone());
+                        let shown: String = title.chars().take(36).collect();
+                        if ui.button(format!("{app}  ·  {shown}")).clicked() {
+                            add = Some(app);
+                            ui.close();
+                        }
+                    }
+                });
+            });
+            ui.menu_button("+ When…", |ui| {
+                ui.weak("States reported by OBS and the Discord plugin:");
+                for (id, title) in crate::config::contexts() {
+                    if ui.button(*title).clicked() {
+                        add_context = Some(*id);
+                        ui.close();
+                    }
+                }
+            });
+            if let Some(i) = self.cfg.profile.filter(|&i| i < names.len()) {
+                if !self.cfg.profiles[i].context.is_empty() && ui.checkbox(&mut self.cfg.profiles[i].anywhere, "also while other apps are in front").changed() {
+                    self.changed();
+                }
+                if ui.small_button("Remove").on_hover_text("Delete this app's layout (Ctrl+Z brings it back)").clicked() {
+                    self.cfg.profiles.remove(i);
+                    self.cfg.profile = None;
+                    self.changed();
+                }
+            }
+        });
+        let new = add.map(|app| (app, "")).or(add_context.map(|c| (String::new(), c)));
+        if let Some((app, context)) = new {
+            self.cfg.profile = Some(self.cfg.find_profile(&app, "", context).unwrap_or_else(|| {
+                self.cfg.profiles.push(crate::config::Profile { app, context: context.to_string(), ..Default::default() });
+                self.changed();
+                self.cfg.profiles.len() - 1
+            }));
+        }
+        if self.cfg.profile.is_some() && self.cfg.smart.is_empty() {
+            ui.colored_label(th.warn, "Select a key and tick ⚡ Smart key to give this app its own buttons.");
+        }
+    }
+
     /// Top bar: brand, pages, connection, undo/redo, brightness, settings.
     pub(super) fn studio_top(&mut self, ui: &mut egui::Ui) {
         let th = self.styles.theme.clone();
@@ -495,6 +593,8 @@ impl App {
         self.deck_panel(ui, cmds);
         ui.add_space(14.0);
         self.page_tabs(ui);
+        ui.add_space(8.0);
+        self.profile_bar(ui);
         ui.add_space(10.0);
         ui.vertical_centered(|ui| {
             ui.label(RichText::new("The wide bottom-right key is the deck's clock slot; it can also be a normal button.").size(th.small_size).color(th.text_dim));
@@ -513,6 +613,7 @@ mod tests {
                 || matches!(&a, crate::config::Action::Open { target } if target.is_empty() || target == "https://")
                 || matches!(&a, crate::config::Action::Hotkey { keys } if keys.is_empty())
                 || matches!(&a, crate::config::Action::Text { text } if text.is_empty())
+                || matches!(&a, crate::config::Action::Obs { command, target } if crate::obs::needs_target(command) && target.is_empty())
                 || p.name == "Macro";
             if !blank {
                 crate::actions::validate(&a).unwrap_or_else(|e| panic!("preset {:?}: {e}", p.name));
