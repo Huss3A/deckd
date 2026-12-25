@@ -5,7 +5,7 @@
 > anything important, and expect rough edges.
 
 A lightweight Rust replacement for Ulanzi Studio, for personal use with my own **Ulanzi D200H** deck
-(USB `2207:0019`). Single ~7 MB executable instead of a ~200 MB Qt/WebEngine app.
+(USB `2207:0019`). Single ~11 MB executable instead of a ~200 MB Qt/WebEngine app.
 
 Protocol knowledge lives in [NOTES.md](NOTES.md).
 
@@ -18,6 +18,7 @@ Protocol knowledge lives in [NOTES.md](NOTES.md).
 4. Run at login, hidden, no console window. *(built: Settings > Launch on Startup, tray icon, close hides to the tray)*
 5. Wide slot control: clock / date / weather / system stats / image or GIF. *(built)*
 6. Multi-page layouts, double-tap and hold actions, macros, pinned keys, real program icons for `run` buttons. *(built)*
+7. Integrations (OBS, Discord) and keys that change with what you are doing. *(built, new in 1.4.0)*
 
 ## Status
 
@@ -27,10 +28,16 @@ Working and verified on the real deck:
 - Button presses mapped to actions: `run`, `open`, `hotkey`, `media` (300 ms debounce).
 - Config file `deck.toml`, hot reload, reconnect when the deck drops.
 - GUI window (egui): clickable deck, button editor, brightness, live status/log. Edits save to `deck.toml`; the service re-uploads.
+- [Discord](#discord-through-vencord) keys through a Vencord plugin, and [smart keys](#smart-keys) that follow a call or the app in front.
+
+Also built: [OBS](#obs) keys over obs-websocket.
 
 `deck.toml` is managed by the app: hand edits are picked up live, but saving from the window or CLI rewrites the file, so comments are not kept.
 
 ## Using it
+
+Download the zip from the [latest release](https://github.com/Huss3A/deckd/releases/latest), unpack it anywhere and start
+`deckd.exe`. To build it yourself instead:
 
 ```powershell
 # cargo lives here on this machine
@@ -52,6 +59,8 @@ compete for it: run only one at a time.
 | `deckd brightness <0-100>` | Set brightness |
 | `deckd upload\|patch <zip> [secs]` | Send a raw layout ZIP (debugging) |
 | `deckd status\|list\|get\|set\|clear\|set-brightness\|validate\|preview\|press\|schema` | Scriptable CLI: JSON output (`deckd schema` prints the config schema) |
+| `deckd smart\|profiles` | Choose the smart keys; list or remove their layouts (see [Smart keys](#smart-keys)) |
+| `deckd feedback` | Show or change the rim-glow settings |
 | `deckd events [--secs N] [--count N] [--history]` | Streams deck events (connect, press, release, gestures, page changes) as NDJSON from the running service; exit 3 if none is running |
 
 `deckd status` also reports `service_running`, `deck_connected`, `page` and the deck info. The running service writes `status.json`
@@ -106,44 +115,6 @@ in memory only), `output_muted` (the default speaker is muted: follows the `mute
 button is `action = media mic_mute` + `state = "mic_muted"`. Window: "Alternate look" with one-click Mic mute / Speaker mute presets.
 CLI: `deckd set 0,0 --action-type media --key mic_mute --state mic_muted --alt-label "Mic MUTED" --alt-color "#b62324"`,
 `deckd preview --alt` renders the alternate looks, `deckd audio` prints the current mute states (read-only).
-**OBS:** action `obs {command, target}` with `record`, `record_pause`, `stream`, `stop`, `scene`, `scene_toggle`, `mute`,
-`virtualcam`, `replay_buffer` or `save_replay` (`target` = the scene or source name for the scene commands / `mute`). `stop` ends
-whichever of stream and recording is running and never starts one; `scene_toggle` goes to the scene, and back to the previous
-one when it is already on air. It uses the WebSocket server built into OBS 28+:
-enable it under Tools > WebSocket Server Settings and enter its password in deckd's Settings (or `[obs] password = "..."`,
-stored as plain text). States `obs_recording`, `obs_streaming`, `obs_virtualcam`, `obs_replay`, `obs_scene` and `obs_muted`
-give a key an alternate look that follows OBS. CLI:
-`deckd set 0,0 --action-type obs --obs scene --target Game --state obs_scene --alt-color "#b62324"`.
-
-**Discord (through Vencord):** action `discord {command}` with `mute`, `deafen`, `leave`, `share_game` (the game or app Discord detects) or `share_screen` (screen 1), the last two
-toggling the stream, and states `discord_muted`, `discord_streaming`,
-`discord_deafened`, `discord_in_voice`. It needs the plugin in `tools/vencord-deckd`: build Vencord from source with that
-folder copied to `src/userplugins/deckd`, install that build, and enable "deckd" in Vencord's plugin list. The plugin connects
-to deckd on `127.0.0.1:4457` (only Discord's pages are accepted), so the deckd window or `serve` must be running.
-CLI: `deckd set 1,0 --action-type discord --discord mute --state discord_muted --alt-color "#b62324"`.
-
-**Smart keys (follow the active window):** pick some keys to be smart, then give apps their own buttons for them. The
-other keys never change, and an app without a layout shows the default buttons. Window: select a key and tick "⚡ Smart key",
-then use the "⚡ Smart keys" row under the deck ("+ App" lists open programs). In `deck.toml`:
-```toml
-smart = ["0,2", "1,2"]
-[[profile]]
-app = "chrome"            # program name; add title = "YouTube" to match only those windows
-[[profile.button]]
-pos = "0,2"
-label = "New tab"
-action = { type = "hotkey", keys = "ctrl+t" }
-```
-CLI: `deckd smart add 0,2 1,2`, `deckd set 0,2 --app chrome --label "New tab" --action-type hotkey --keys ctrl+t`,
-`deckd profiles`, `deckd profiles remove --app chrome`; `get`, `clear`, `press` and `preview` take `--app` too.
-**Plugin contexts:** a layout can follow a state a plugin reports instead of a program: `context = "discord:call"`,
-`"discord:streaming"` or `"discord:dm"` (from the Vencord plugin; window: "+ When…"). It applies while Discord is in front,
-or everywhere with `anywhere = true`, where a front app's own layout still wins. CLI: `set 0,2 --context discord:call
---anywhere ...`. OBS works the same way without a plugin: `"obs:live"` (streaming or recording), `"obs:streaming"`,
-`"obs:recording"`. Layouts that apply at the same time share the smart keys: each key uses the most important layout that
-defines it (own app in front, then the front app's layout, then `anywhere` ones, OBS before Discord).
-While deckd's own window is in front the keys keep the last app's layout. Store apps may all report as
-`applicationframehost`, so match those by `title`.
 
 **Pages:** top-level `pages = N` (1-9) and `page = 2` on a button (omitted = page 1). A `page` action on a button switches
 the deck to another page (the service re-uploads that page's layout, ~1 s). Put a "back" button on each later page yourself.
@@ -169,6 +140,71 @@ Each button can override the tap and double-tap rim colors (`rim_tap`, `rim_doub
 that one button's picture with a border, then the normal picture. Also in the window under "Button feedback", and `deckd feedback`.
 Example volume-up button: `action = media vol_up` plus `repeat = media vol_up` (tap = one step, hold = continuous).
 
+## Integrations
+
+### OBS
+
+Action `obs {command, target}` with `record`, `record_pause`, `stream`, `stop`, `scene`, `scene_toggle`, `mute`,
+`virtualcam`, `replay_buffer` or `save_replay` (`target` = the scene or source name for the scene commands / `mute`). `stop` ends
+whichever of stream and recording is running and never starts one; `scene_toggle` goes to the scene, and back to the previous
+one when it is already on air. It uses the WebSocket server built into OBS 28+:
+enable it under Tools > WebSocket Server Settings and enter its password in deckd's Settings (or `[obs] password = "..."`,
+stored as plain text). States `obs_recording`, `obs_streaming`, `obs_virtualcam`, `obs_replay`, `obs_scene` and `obs_muted`
+give a key an alternate look that follows OBS. CLI:
+`deckd set 0,0 --action-type obs --obs scene --target Game --state obs_scene --alt-color "#b62324"`.
+
+### Discord (through Vencord)
+
+Action `discord {command}` with `mute`, `deafen`, `leave`, `share_game` (the game or app Discord detects) or `share_screen` (screen 1), the last two
+toggling the stream, and states `discord_muted`, `discord_streaming`,
+`discord_deafened`, `discord_in_voice`. Sharing needs you to be in a voice channel; `share_game` also needs Discord to
+detect a game.
+CLI: `deckd set 1,0 --action-type discord --discord mute --state discord_muted --alt-color "#b62324"`.
+
+It needs the plugin in `tools/vencord-deckd`, which means running Vencord built from source (Node, git and pnpm). Quit
+Discord before the last step.
+```powershell
+git clone https://github.com/Vendicated/Vencord
+cd Vencord
+New-Item -ItemType Directory -Force src\userplugins
+Copy-Item -Recurse <deckd repo>\tools\vencord-deckd src\userplugins\deckd
+pnpm install
+pnpm build
+pnpm inject
+```
+Keep that folder: Vencord's own updater keeps working from it, and the plugin survives updates. The plugin is on by default
+("deckd" in Vencord's plugin list) and connects to deckd on `127.0.0.1:4457` (only Discord's pages are accepted), so the
+deckd window or `serve` must be running. After changing the plugin, copy it again, `pnpm build` and press Ctrl+R in Discord.
+
+## Smart keys
+
+Pick some keys to be smart, then give apps their own buttons for them. The
+other keys never change, and an app without a layout shows the default buttons. Window: select a key and tick "⚡ Smart key",
+then use the "⚡ Smart keys" row under the deck ("+ App" lists open programs). In `deck.toml`:
+```toml
+smart = ["0,2", "1,2"]
+[[profile]]
+app = "chrome"            # program name; add title = "YouTube" to match only those windows
+[[profile.button]]
+pos = "0,2"
+label = "New tab"
+action = { type = "hotkey", keys = "ctrl+t" }
+```
+CLI: `deckd smart add 0,2 1,2`, `deckd set 0,2 --app chrome --label "New tab" --action-type hotkey --keys ctrl+t`,
+`deckd profiles`, `deckd profiles remove --app chrome`; `get`, `clear`, `press` and `preview` take `--app` too.
+
+**Plugin contexts:** a layout can follow a state a plugin reports instead of a program: `context = "discord:call"`,
+`"discord:streaming"` or `"discord:dm"` (from the Vencord plugin; window: "+ When…"). It applies while Discord is in front,
+or everywhere with `anywhere = true`, where a front app's own layout still wins. CLI: `set 0,2 --context discord:call
+--anywhere ...`.
+
+OBS works the same way without a plugin: `"obs:live"` (streaming or recording), `"obs:streaming"`,
+`"obs:recording"`. Layouts that apply at the same time share the smart keys: each key uses the most important layout that
+defines it (own app in front, then the front app's layout, then `anywhere` ones, OBS before Discord).
+
+While deckd's own window is in front the keys keep the last app's layout. Store apps may all report as
+`applicationframehost`, so match those by `title`.
+
 ## Window styles (skins)
 
 The window's look is separate from the deck config. A style is a TOML file: drop `name.toml` (or a folder `name\style.toml` that
@@ -193,11 +229,15 @@ that feeds the deck; per-button rim colors sit next to the gesture they belong t
 | `src/protocol.rs` | HID framing, handshake, ZIP upload |
 | `src/layout.rs` | Renders icons, builds the layout ZIP (see gotchas in NOTES.md) |
 | `src/config.rs` | `deck.toml` types, load/save/validate |
-| `src/actions.rs` | run / open / hotkey / media execution |
+| `src/actions.rs` | Carries out actions; finds the app in front |
 | `src/service.rs` | Background service: connect, upload, events, reload, reconnect |
 | `src/gui.rs` | egui window |
 | `src/agent.rs` | Scriptable CLI commands (JSON, exit codes) |
+| `src/obs.rs` | obs-websocket client and OBS state |
+| `src/discord.rs` | Local WebSocket the Vencord plugin connects to |
 | `src/main.rs` | CLI entry |
+| `tools/vencord-deckd` | The Vencord plugin |
+| `tools/push.ps1`, `tools/release.ps1` | Publishing, for the owner |
 | `tools/hook_hid.js` | Frida hook that logged Ulanzi Studio's HID traffic |
 | `tools/*.py` | Small test scripts |
 
